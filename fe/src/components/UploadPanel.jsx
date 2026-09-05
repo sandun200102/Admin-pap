@@ -3,6 +3,7 @@ import { useState, useCallback } from "react";
 import { UploadCloud, Film, X } from "lucide-react";
 import { uploadFiles, uploadVideo } from "../api/mediaApi";
 import { COUNTRIES } from "../constants/countries";
+import Toast from "./Toast";
 
 const VIDEO_EXTENSIONS = ["mp4", "mov", "webm", "mkv", "avi"];
 
@@ -17,11 +18,15 @@ let nextId = 0;
 export default function UploadPanel({ onUploaded }) {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [imageProgress, setImageProgress] = useState(0);
   const [error, setError] = useState("");
+  const [toast, setToast] = useState(null); // { message, type }
 
   // Videos wait here (with description/country filled in) before upload.
-  // Shape: { id, file, description, country, progress }
+  // Shape: { id, file, description, country, progress, uploading }
   const [pendingVideos, setPendingVideos] = useState([]);
+
+  const showToast = (message, type = "success") => setToast({ message, type });
 
   const handleFiles = async (fileList) => {
     const files = Array.from(fileList);
@@ -40,6 +45,7 @@ export default function UploadPanel({ onUploaded }) {
           description: "",
           country: "",
           progress: 0,
+          uploading: false,
         })),
       ]);
     }
@@ -47,14 +53,23 @@ export default function UploadPanel({ onUploaded }) {
     // Images have no metadata to collect, upload immediately.
     if (images.length) {
       setUploading(true);
+      setImageProgress(0);
       setError("");
       try {
-        await uploadFiles(images, () => {});
+        await uploadFiles(images, setImageProgress);
         onUploaded();
+        showToast(
+          images.length === 1
+            ? "Image uploaded successfully!"
+            : `${images.length} images uploaded successfully!`
+        );
       } catch (err) {
-        setError(err.response?.data?.message || "Upload failed");
+        const msg = err.response?.data?.message || "Upload failed";
+        setError(msg);
+        showToast(msg, "error");
       } finally {
         setUploading(false);
+        setImageProgress(0);
       }
     }
   };
@@ -81,6 +96,7 @@ export default function UploadPanel({ onUploaded }) {
       return;
     }
     setError("");
+    updatePendingVideo(video.id, "uploading", true);
     try {
       await uploadVideo(
         video.file,
@@ -89,13 +105,21 @@ export default function UploadPanel({ onUploaded }) {
       );
       removePendingVideo(video.id);
       onUploaded();
+      showToast("Video uploaded successfully!");
     } catch (err) {
-      setError(err.response?.data?.message || "Video upload failed");
+      const msg = err.response?.data?.message || "Video upload failed";
+      setError(msg);
+      showToast(msg, "error");
+      updatePendingVideo(video.id, "uploading", false);
     }
   };
 
   return (
     <div>
+      {toast && (
+        <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />
+      )}
+
       <div
         onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
         onDragLeave={() => setDragging(false)}
@@ -120,7 +144,15 @@ export default function UploadPanel({ onUploaded }) {
         </label>
 
         {uploading && (
-          <p className="text-sm text-gray-500 mt-3">Uploading images…</p>
+          <div className="mt-4 max-w-xs mx-auto">
+            <div className="w-full bg-gray-200 rounded-full h-2.5 overflow-hidden">
+              <div
+                className="bg-blue-600 h-2.5 transition-all duration-150"
+                style={{ width: `${imageProgress}%` }}
+              />
+            </div>
+            <p className="text-xs text-gray-500 mt-1">{imageProgress}% uploaded</p>
+          </div>
         )}
         {error && <p className="text-red-500 text-sm mt-2">{error}</p>}
       </div>
@@ -130,58 +162,71 @@ export default function UploadPanel({ onUploaded }) {
           {pendingVideos.map((video) => (
             <div
               key={video.id}
-              className="border rounded-lg p-4 bg-white shadow-sm flex flex-col sm:flex-row gap-3 sm:items-end"
+              className="border rounded-lg p-4 bg-white shadow-sm flex flex-col gap-3"
             >
-              <div className="flex items-center gap-2 sm:w-40 shrink-0">
-                <Film size={18} className="text-gray-400" />
-                <span className="text-sm text-gray-700 truncate" title={video.file.name}>
-                  {video.file.name}
-                </span>
+              <div className="flex flex-col sm:flex-row gap-3 sm:items-end">
+                <div className="flex items-center gap-2 sm:w-40 shrink-0">
+                  <Film size={18} className="text-gray-400" />
+                  <span className="text-sm text-gray-700 truncate" title={video.file.name}>
+                    {video.file.name}
+                  </span>
+                </div>
+
+                <div className="flex-1">
+                  <label className="block text-xs text-gray-500 mb-1">Description</label>
+                  <input
+                    type="text"
+                    value={video.description}
+                    disabled={video.uploading}
+                    onChange={(e) => updatePendingVideo(video.id, "description", e.target.value)}
+                    placeholder="What's this video about?"
+                    className="w-full border rounded-md px-2 py-1.5 text-sm disabled:bg-gray-100"
+                  />
+                </div>
+
+                <div className="sm:w-48">
+                  <label className="block text-xs text-gray-500 mb-1">Country</label>
+                  <select
+                    value={video.country}
+                    disabled={video.uploading}
+                    onChange={(e) => updatePendingVideo(video.id, "country", e.target.value)}
+                    className="w-full border rounded-md px-2 py-1.5 text-sm disabled:bg-gray-100"
+                  >
+                    <option value="">Select country</option>
+                    {COUNTRIES.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => submitVideo(video)}
+                    disabled={video.uploading}
+                    className="px-3 py-1.5 bg-blue-600 text-white text-sm rounded-md hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {video.uploading ? `${video.progress}%` : "Upload video"}
+                  </button>
+                  {!video.uploading && (
+                    <button
+                      onClick={() => removePendingVideo(video.id)}
+                      className="p-1.5 text-gray-400 hover:text-red-500"
+                      title="Remove"
+                    >
+                      <X size={16} />
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <div className="flex-1">
-                <label className="block text-xs text-gray-500 mb-1">Description</label>
-                <input
-                  type="text"
-                  value={video.description}
-                  onChange={(e) => updatePendingVideo(video.id, "description", e.target.value)}
-                  placeholder="What's this video about?"
-                  className="w-full border rounded-md px-2 py-1.5 text-sm"
-                />
-              </div>
-
-              <div className="sm:w-48">
-                <label className="block text-xs text-gray-500 mb-1">Country</label>
-                <select
-                  value={video.country}
-                  onChange={(e) => updatePendingVideo(video.id, "country", e.target.value)}
-                  className="w-full border rounded-md px-2 py-1.5 text-sm"
-                >
-                  <option value="">Select country</option>
-                  {COUNTRIES.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="flex gap-2">
-                <button
-                  onClick={() => submitVideo(video)}
-                  disabled={video.progress > 0 && video.progress < 100}
-                  className="px-3 py-1.5 bg-blue-600 text-white text-sm rounded-md hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
-                >
-                  {video.progress > 0 && video.progress < 100
-                    ? `${video.progress}%`
-                    : "Upload video"}
-                </button>
-                <button
-                  onClick={() => removePendingVideo(video.id)}
-                  className="p-1.5 text-gray-400 hover:text-red-500"
-                  title="Remove"
-                >
-                  <X size={16} />
-                </button>
-              </div>
+              {video.uploading && (
+                <div className="w-full bg-gray-200 rounded-full h-2 overflow-hidden">
+                  <div
+                    className="bg-blue-600 h-2 transition-all duration-150"
+                    style={{ width: `${video.progress}%` }}
+                  />
+                </div>
+              )}
             </div>
           ))}
         </div>
