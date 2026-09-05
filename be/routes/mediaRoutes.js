@@ -4,6 +4,7 @@ import {
   uploadMedia,
   getAllMedia,
   getMediaByKey,
+  updateVideoMeta,
   deleteMedia,
   deleteMultipleMedia,
 } from "../controllers/mediaController.js";
@@ -20,6 +21,10 @@ router.get("/", getAllMedia);
 
 // Get a single media item by its S3 key (key must be URL-encoded)
 router.get("/:key", getMediaByKey);
+
+// Update description/country for an existing video — key must be URL-encoded
+// Protected: requires a valid Bearer token
+router.patch("/:key/meta", requireAuth, updateVideoMeta);
 
 // Delete a single file — body: { key }
 // Protected: requires a valid Bearer token

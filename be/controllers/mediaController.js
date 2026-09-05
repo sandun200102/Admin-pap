@@ -11,6 +11,8 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuid } from "uuid";
 import multer from "multer";
 import dotenv from "dotenv";
+import { connectDB } from "../config/db.js";
+import Video from "../models/Video.js";
 
 dotenv.config();
 
@@ -91,9 +93,15 @@ export const uploadMedia = async (req, res) => {
       });
     }
 
+    // Optional metadata for videos — sent as plain fields (applies to every
+    // video file in this request) since the frontend uploads one video at a
+    // time when metadata is attached.
+    const { description = "", country = "" } = req.body;
+
     const uploaded = await Promise.all(
       req.files.map(async (file) => {
         const key = `${MEDIA_PREFIX}${uuid()}-${file.originalname.replace(/\s+/g, "-")}`;
+        const type = getFileType(key);
 
         await s3Client.send(
           new PutObjectCommand({
@@ -104,12 +112,34 @@ export const uploadMedia = async (req, res) => {
           })
         );
 
+        // Videos get a companion record in MongoDB holding the
+        // description + country the user entered for it.
+        if (type === "video") {
+          try {
+            await connectDB();
+            await Video.create({
+              key,
+              originalName: file.originalname,
+              description,
+              country,
+              size: file.size,
+              mimetype: file.mimetype,
+            });
+          } catch (dbErr) {
+            // Don't fail the whole upload if Mongo write fails — the file
+            // is already safely in S3. Log it so it can be investigated.
+            console.error("MONGO SAVE VIDEO META ERROR:", dbErr);
+          }
+        }
+
         return {
           key,
-          type: getFileType(key),
+          type,
           originalName: file.originalname,
           size: file.size,
           mimetype: file.mimetype,
+          description: type === "video" ? description : undefined,
+          country: type === "video" ? country : undefined,
         };
       })
     );
@@ -150,14 +180,40 @@ export const getAllMedia = async (req, res) => {
       (item) => item.Key !== MEDIA_PREFIX
     );
 
+    // Pull description/country for every video in one query and index by
+    // key so we can merge it into the S3 listing below.
+    let videoMetaByKey = {};
+    try {
+      await connectDB();
+      const videoDocs = await Video.find(
+        { key: { $in: contents.map((c) => c.Key) } },
+        "key description country"
+      ).lean();
+      videoMetaByKey = Object.fromEntries(
+        videoDocs.map((v) => [v.key, { description: v.description, country: v.country }])
+      );
+    } catch (dbErr) {
+      console.error("MONGO FETCH VIDEO META ERROR:", dbErr);
+    }
+
     let items = await Promise.all(
-      contents.map(async (item) => ({
-        key: item.Key,
-        type: getFileType(item.Key),
-        url: await buildSignedUrl(item.Key),
-        lastModified: item.LastModified,
-        size: item.Size,
-      }))
+      contents.map(async (item) => {
+        const itemType = getFileType(item.Key);
+        const base = {
+          key: item.Key,
+          type: itemType,
+          url: await buildSignedUrl(item.Key),
+          lastModified: item.LastModified,
+          size: item.Size,
+        };
+
+        if (itemType === "video") {
+          const meta = videoMetaByKey[item.Key] || { description: "", country: "" };
+          return { ...base, ...meta };
+        }
+
+        return base;
+      })
     );
 
     if (type === "image" || type === "video") {
@@ -199,12 +255,25 @@ export const getMediaByKey = async (req, res) => {
     await s3Client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
 
     const url = await buildSignedUrl(key);
+    const type = getFileType(key);
+
+    let meta = {};
+    if (type === "video") {
+      try {
+        await connectDB();
+        const doc = await Video.findOne({ key }, "description country").lean();
+        meta = { description: doc?.description || "", country: doc?.country || "" };
+      } catch (dbErr) {
+        console.error("MONGO FETCH VIDEO META ERROR:", dbErr);
+      }
+    }
 
     return res.json({
       status: "success",
       key,
-      type: getFileType(key),
+      type,
       url,
+      ...meta,
     });
   } catch (err) {
     if (err.name === "NotFound" || err.$metadata?.httpStatusCode === 404) {
@@ -214,6 +283,58 @@ export const getMediaByKey = async (req, res) => {
     return res.status(500).json({
       status: "error",
       message: "Error retrieving media from S3",
+      error: err.message,
+    });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// UPDATE — description / country for an existing video
+// PATCH /api/media/:key/meta   body: { description, country }
+// ---------------------------------------------------------------------------
+
+export const updateVideoMeta = async (req, res) => {
+  try {
+    const key = decodeURIComponent(req.params.key);
+    const { description, country } = req.body;
+
+    if (getFileType(key) !== "video") {
+      return res.status(400).json({
+        status: "error",
+        message: "Description/country metadata only applies to videos.",
+      });
+    }
+
+    await connectDB();
+
+    const update = {};
+    if (description !== undefined) update.description = description;
+    if (country !== undefined) update.country = country;
+
+    const doc = await Video.findOneAndUpdate(
+      { key },
+      { $set: update },
+      { new: true, upsert: false }
+    ).lean();
+
+    if (!doc) {
+      return res.status(404).json({
+        status: "error",
+        message: "No metadata record found for this video.",
+      });
+    }
+
+    return res.json({
+      status: "success",
+      key,
+      description: doc.description,
+      country: doc.country,
+    });
+  } catch (err) {
+    console.error("UPDATE VIDEO META ERROR:", err);
+    return res.status(500).json({
+      status: "error",
+      message: "Failed to update video metadata",
       error: err.message,
     });
   }
@@ -233,6 +354,13 @@ export const deleteMedia = async (req, res) => {
     }
 
     await s3Client.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+
+    try {
+      await connectDB();
+      await Video.deleteOne({ key });
+    } catch (dbErr) {
+      console.error("MONGO DELETE VIDEO META ERROR:", dbErr);
+    }
 
     return res.json({
       status: "success",
@@ -270,6 +398,13 @@ export const deleteMultipleMedia = async (req, res) => {
         },
       })
     );
+
+    try {
+      await connectDB();
+      await Video.deleteMany({ key: { $in: keys } });
+    } catch (dbErr) {
+      console.error("MONGO BATCH DELETE VIDEO META ERROR:", dbErr);
+    }
 
     return res.json({
       status: "success",

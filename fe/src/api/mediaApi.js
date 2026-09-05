@@ -28,7 +28,7 @@ export const fetchMedia = (type) =>
 export const fetchMediaByKey = (key) =>
   API.get(`/api/media/${encodeURIComponent(key)}`);
 
-// POST /api/media/upload
+// POST /api/media/upload  (images, or any files with no per-file metadata)
 export const uploadFiles = (files, onProgress) => {
   const formData = new FormData();
   files.forEach((file) => formData.append("files", file));
@@ -37,6 +37,22 @@ export const uploadFiles = (files, onProgress) => {
     onUploadProgress: (e) => onProgress(Math.round((e.loaded * 100) / e.total)),
   });
 };
+
+// POST /api/media/upload  (single video + its description/country)
+export const uploadVideo = (file, { description, country }, onProgress) => {
+  const formData = new FormData();
+  formData.append("files", file);
+  formData.append("description", description || "");
+  formData.append("country", country || "");
+  return API.post("/api/media/upload", formData, {
+    headers: { "Content-Type": "multipart/form-data" },
+    onUploadProgress: (e) => onProgress(Math.round((e.loaded * 100) / e.total)),
+  });
+};
+
+// PATCH /api/media/:key/meta  (edit description/country of an existing video)
+export const updateVideoMeta = (key, { description, country }) =>
+  API.patch(`/api/media/${encodeURIComponent(key)}/meta`, { description, country });
 
 // DELETE /api/media  (single file, body: { key })
 export const deleteMedia = (key) => API.delete("/api/media", { data: { key } });

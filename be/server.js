@@ -3,6 +3,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import mediaRoutes from "./routes/mediaRoutes.js";
 import authRoutes from "./routes/authRoutes.js";
+import { connectDB } from "./config/db.js";
 
 dotenv.config();
 
@@ -48,4 +49,13 @@ app.use("/api/media", mediaRoutes);
 app.get("/", (req, res) => res.send("S3 media backend running"));
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+
+connectDB()
+  .then(() => {
+    console.log("MongoDB connected");
+    app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+  })
+  .catch((err) => {
+    console.error("MongoDB connection failed:", err.message);
+    process.exit(1);
+  });
