@@ -79,6 +79,14 @@ const buildSignedUrl = (key, expiresIn = 3600) => {
   return getSignedUrl(s3Client, command, { expiresIn });
 };
 
+// Extension fallback for browsers that send an empty/generic mimetype
+// (e.g. some mobile browsers send "" or "application/octet-stream" for
+// .mov/.mkv files) — same allow-list used for direct-to-S3 uploads below.
+const ALLOWED_EXTENSIONS = [
+  "png", "jpg", "jpeg", "webp", "gif",
+  "mp4", "mov", "webm", "mkv",
+];
+
 // ---------------------------------------------------------------------------
 // UPLOAD — images & videos
 // POST /api/media/upload   (multipart/form-data, field name: "files")
@@ -154,6 +162,123 @@ export const uploadMedia = async (req, res) => {
     return res.status(500).json({
       status: "error",
       message: "File upload failed",
+      error: err.message,
+    });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// PRESIGN — get a direct-to-S3 upload URL (for large files, esp. videos)
+// POST /api/media/presign   body: { filename, mimetype }
+//
+// Vercel Serverless Functions hard-cap the REQUEST BODY at 4.5MB — that
+// limit is enforced by the platform itself, before our Express app (and
+// therefore before multer's fileSize limit) ever runs. Sending a video
+// through POST /api/media/upload on Vercel will 413 for anything over
+// ~4.5MB, and because the platform rejects it before our cors()
+// middleware runs, the browser reports it as a CORS error instead of a
+// 413. So for videos we skip our server entirely: the browser PUTs the
+// file straight to S3 using a short-lived presigned URL generated here.
+// ---------------------------------------------------------------------------
+
+export const getUploadUrl = async (req, res) => {
+  try {
+    const { filename, mimetype } = req.body;
+
+    if (!filename || !mimetype) {
+      return res.status(400).json({
+        status: "error",
+        message: "filename and mimetype are required",
+      });
+    }
+
+    const ext = filename.split(".").pop().toLowerCase();
+    const mimeOk = ALLOWED_MIME_TYPES.includes(mimetype);
+    const extOk = ALLOWED_EXTENSIONS.includes(ext);
+
+    if (!mimeOk && !extOk) {
+      return res.status(400).json({
+        status: "error",
+        message: `File type not allowed: ${mimetype || ext}`,
+      });
+    }
+
+    const key = `${MEDIA_PREFIX}${uuid()}-${filename.replace(/\s+/g, "-")}`;
+
+    const command = new PutObjectCommand({
+      Bucket: BUCKET,
+      Key: key,
+      ContentType: mimetype,
+    });
+
+    // Short expiry — this URL is only meant to be used immediately by the
+    // browser that just requested it.
+    const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 300 });
+
+    return res.json({
+      status: "success",
+      key,
+      uploadUrl,
+    });
+  } catch (err) {
+    console.error("PRESIGN UPLOAD ERROR:", err);
+    return res.status(500).json({
+      status: "error",
+      message: "Failed to generate upload URL",
+      error: err.message,
+    });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// CONFIRM — record metadata after a successful direct-to-S3 upload
+// POST /api/media/confirm   body: { key, originalName, size, mimetype, description, country }
+// ---------------------------------------------------------------------------
+
+export const confirmUpload = async (req, res) => {
+  try {
+    const { key, originalName, size, mimetype, description = "", country = "" } = req.body;
+
+    if (!key) {
+      return res.status(400).json({ status: "error", message: "key is required" });
+    }
+
+    // Sanity check the object actually landed in S3 before trusting the client.
+    try {
+      await s3Client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
+    } catch (headErr) {
+      return res.status(400).json({
+        status: "error",
+        message: "File not found in S3 — upload may have failed.",
+      });
+    }
+
+    const type = getFileType(key);
+
+    if (type === "video") {
+      await connectDB();
+      await Video.create({
+        key,
+        originalName: originalName || key,
+        description,
+        country,
+        size,
+        mimetype,
+      });
+    }
+
+    return res.status(201).json({
+      status: "success",
+      key,
+      type,
+      description: type === "video" ? description : undefined,
+      country: type === "video" ? country : undefined,
+    });
+  } catch (err) {
+    console.error("CONFIRM UPLOAD ERROR:", err);
+    return res.status(500).json({
+      status: "error",
+      message: "Failed to confirm upload",
       error: err.message,
     });
   }
@@ -355,16 +480,26 @@ export const deleteMedia = async (req, res) => {
 
     await s3Client.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
 
-    try {
-      await connectDB();
-      await Video.deleteOne({ key });
-    } catch (dbErr) {
-      console.error("MONGO DELETE VIDEO META ERROR:", dbErr);
+    // Only videos have a companion Mongo record — skip the DB call for images.
+    let mongoWarning;
+    if (getFileType(key) === "video") {
+      try {
+        await connectDB();
+        const result = await Video.deleteOne({ key });
+        if (result.deletedCount === 0) {
+          mongoWarning = "No matching video record was found in MongoDB.";
+        }
+      } catch (dbErr) {
+        console.error("MONGO DELETE VIDEO META ERROR:", dbErr);
+        mongoWarning =
+          "File was deleted from storage, but removing its MongoDB record failed. It may need manual cleanup.";
+      }
     }
 
     return res.json({
       status: "success",
       message: `File ${key} deleted successfully.`,
+      ...(mongoWarning && { warning: mongoWarning }),
     });
   } catch (err) {
     console.error("DELETE MEDIA ERROR:", err);
@@ -399,17 +534,29 @@ export const deleteMultipleMedia = async (req, res) => {
       })
     );
 
-    try {
-      await connectDB();
-      await Video.deleteMany({ key: { $in: keys } });
-    } catch (dbErr) {
-      console.error("MONGO BATCH DELETE VIDEO META ERROR:", dbErr);
+    // Only video keys have companion Mongo records.
+    const videoKeys = keys.filter((k) => getFileType(k) === "video");
+
+    let mongoWarning;
+    if (videoKeys.length > 0) {
+      try {
+        await connectDB();
+        const result = await Video.deleteMany({ key: { $in: videoKeys } });
+        if (result.deletedCount < videoKeys.length) {
+          mongoWarning = `Only ${result.deletedCount}/${videoKeys.length} video record(s) were found and removed from MongoDB.`;
+        }
+      } catch (dbErr) {
+        console.error("MONGO BATCH DELETE VIDEO META ERROR:", dbErr);
+        mongoWarning =
+          "Files were deleted from storage, but removing their MongoDB records failed. They may need manual cleanup.";
+      }
     }
 
     return res.json({
       status: "success",
       message: `${keys.length} file(s) deleted successfully.`,
       deleted: keys,
+      ...(mongoWarning && { warning: mongoWarning }),
     });
   } catch (err) {
     console.error("BATCH DELETE MEDIA ERROR:", err);

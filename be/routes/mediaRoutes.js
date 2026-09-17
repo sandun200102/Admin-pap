@@ -2,6 +2,8 @@ import { Router } from "express";
 import {
   upload,
   uploadMedia,
+  getUploadUrl,
+  confirmUpload,
   getAllMedia,
   getMediaByKey,
   updateVideoMeta,
@@ -12,9 +14,19 @@ import { requireAuth } from "../middleware/authMiddleware.js";
 
 const router = Router();
 
-// Upload one or more images/videos — field name must be "files"
+// Upload one or more images (small files only — this still goes through
+// our server, so it's subject to Vercel's 4.5MB request body limit).
 // Protected: requires a valid Bearer token
 router.post("/upload", requireAuth, upload.array("files", 10), uploadMedia);
+
+// Get a presigned S3 PUT URL — used for videos so the file goes straight
+// from the browser to S3 and never touches our 4.5MB-limited function.
+// Protected: requires a valid Bearer token
+router.post("/presign", requireAuth, getUploadUrl);
+
+// Record metadata (description/country) after a successful direct-to-S3
+// upload. Protected: requires a valid Bearer token
+router.post("/confirm", requireAuth, confirmUpload);
 
 // List all media (optionally ?type=image or ?type=video)
 router.get("/", getAllMedia);
