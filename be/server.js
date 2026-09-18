@@ -11,7 +11,7 @@ const app = express();
 
 // Comma-separated list in CLIENT_URL supports multiple local dev origins,
 // e.g. CLIENT_URL=http://localhost:5173,http://localhost:3000
-const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:5173")
+const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:5173" ||"https://www.pulseadmin.gleeze.com" ||"https://pulseadmin.gleeze.com")
   .split(",")
   .map((o) => o.trim());
 
